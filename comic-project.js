@@ -8,15 +8,19 @@ const layouts = {
 };
 
 const workspaceNav = document.querySelector('#workspace-nav');
-const pageSelect = document.querySelector('#page-select');
-const frameSelect = document.querySelector('#frame-select');
 const pageViewButton = document.querySelector('#page-view');
 const editStatus = document.querySelector('#edit-status');
-const pageDialog = document.querySelector('#pages-dialog');
-const saveDialog = document.querySelector('#save-dialog');
-const pageTitle = document.querySelector('#page-title');
+const devicePanel = document.querySelector('#device-panel');
 const layoutChoices = document.querySelector('#layout-choices');
 const fileInput = document.querySelector('#project-file');
+const keyboard = document.querySelector('#touch-keyboard');
+const entryValue = document.querySelector('#entry-value');
+let deviceScreen = null;
+let entry;
+let keyboardMode;
+let upperCase;
+let confirmAction;
+let confirmReturn;
 const makePage = () => ({ title: '', layout: 'single', frames: [] });
 let project = { version: 1, pages: [makePage()], page: 0, frame: 0 };
 let pageView = false;
@@ -83,18 +87,52 @@ function openFrame(page, frame) {
     render();
 }
 
-function closeDrafts() {
-    if ((textDraft || bubbleDraft) && !window.confirm('Discard the unplaced text or bubble?')) return false;
-    textDraft = bubbleDraft = null;
-    return true;
+function positionDevice() {
+    const rect = canvas.getBoundingClientRect();
+    const scale = rect.width / 1280;
+    devicePanel.style.transform = 'translate(' + (rect.left + X * scale) + 'px,' +
+        (rect.top + Y * scale) + 'px) scale(' + scale + ')';
+    workspaceNav.style.transform = 'translate(' + (rect.left + 1009 * scale) + 'px,' +
+        (rect.top + 380 * scale) + 'px) scale(' + scale + ')';
+}
+
+function showDeviceScreen(name) {
+    deviceScreen = name;
+    devicePanel.hidden = !name;
+    workspaceNav.inert = Boolean(name);
+    toolPanel.inert = Boolean(name);
+    for (const section of devicePanel.children) section.hidden = section.id !== name + '-screen';
+    if (name) {
+        spaceHeld = false;
+        positionDevice();
+        const section = document.querySelector('#' + name + '-screen');
+        section.scrollTop = 0;
+        section.querySelector('button')?.focus({ preventScroll: true });
+    }
+}
+
+function confirmOnDevice(title, message, label, action) {
+    confirmReturn = deviceScreen;
+    confirmAction = action;
+    document.querySelector('#confirm-title').textContent = title;
+    document.querySelector('#confirm-message').textContent = message;
+    document.querySelector('#confirm-apply').textContent = label;
+    showDeviceScreen('confirm');
+}
+
+function afterDrafts(action) {
+    if (textDraft || bubbleDraft) {
+        confirmOnDevice('Unplaced artwork', 'Discard the unplaced text or bubble?', 'Discard', () => {
+            textDraft = bubbleDraft = null;
+            action();
+        });
+    } else {
+        action();
+    }
 }
 
 function requestFrame(page, frame) {
-    if (!closeDrafts()) {
-        syncWorkspace();
-        return;
-    }
-    openFrame(page, frame);
+    afterDrafts(() => openFrame(page, frame));
 }
 
 function editLabel(page, index) {
@@ -103,24 +141,29 @@ function editLabel(page, index) {
 
 function syncWorkspace() {
     workspaceNav.hidden = !screen;
-    document.querySelector('#workspace').classList.toggle('editing', screen);
     if (!screen) return;
-    pageSelect.replaceChildren(...project.pages.map((page, i) => new Option(editLabel(page, i), i)));
-    pageSelect.value = project.page;
-    frameSelect.replaceChildren(...Array.from({ length: frameCount() }, (_, i) => new Option('Frame ' + (i + 1), i)));
-    frameSelect.value = project.frame;
+    positionDevice();
+    const pageButton = document.querySelector('#current-page');
+    pageButton.textContent = 'Page ' + (project.page + 1);
+    pageButton.title = editLabel(currentPage(), project.page);
+    document.querySelector('#current-frame').textContent = 'Frame ' + (project.frame + 1);
+    document.querySelector('#previous-page').disabled = project.page === 0;
+    document.querySelector('#next-page').disabled = project.page === project.pages.length - 1;
+    document.querySelector('#previous-frame').disabled = project.frame === 0;
+    document.querySelector('#next-frame').disabled = project.frame === frameCount() - 1;
     pageViewButton.textContent = pageView ? 'Edit frame' : 'Page view';
     canvas.setAttribute('aria-label', pageView ? 'Comic page preview' : 'SKICAK touch drawing simulator');
     updatePanel();
 }
 
 function leaveSketch() {
-    if (!closeDrafts()) return;
-    storeFrame();
-    screen = false;
-    syncWorkspace();
-    updatePanel();
-    render();
+    afterDrafts(() => {
+        storeFrame();
+        screen = false;
+        syncWorkspace();
+        updatePanel();
+        render();
+    });
 }
 
 function openHeaderAction(x) {
@@ -129,11 +172,102 @@ function openHeaderAction(x) {
 }
 
 function changePageView() {
-    if (!closeDrafts()) return;
-    storeFrame();
-    pageView = !pageView;
-    syncWorkspace();
-    render();
+    afterDrafts(() => {
+        storeFrame();
+        pageView = !pageView;
+        syncWorkspace();
+        render();
+    });
+}
+
+function renderKeyboard() {
+    const rows = keyboardMode === 'numbers'
+        ? ['1234567890', '@#$%&*()-+', '!?/":;,.=_\'']
+        : ['qwertyuiop', 'asdfghjkl', 'zxcvbnm!?'];
+    keyboard.replaceChildren();
+    function key(row, label, action, attribute) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        if (attribute) button.setAttribute(attribute, '');
+        button.addEventListener('pointerdown', event => event.preventDefault());
+        button.addEventListener('click', action);
+        row.append(button);
+    }
+    for (const letters of rows) {
+        const row = document.createElement('div');
+        row.className = 'key-row';
+        for (const glyph of upperCase ? letters.toUpperCase() : letters) {
+            key(row, glyph, () => {
+                typeKey(glyph);
+                if (upperCase) {
+                    upperCase = false;
+                    renderKeyboard();
+                }
+            });
+        }
+        keyboard.append(row);
+    }
+    const row = document.createElement('div');
+    row.className = 'key-row';
+    key(row, keyboardMode === 'numbers' ? 'ABC' : '123', () => {
+        keyboardMode = keyboardMode === 'numbers' ? 'letters' : 'numbers';
+        renderKeyboard();
+    }, 'data-wide');
+    key(row, 'Shift', () => {
+        upperCase = !upperCase;
+        renderKeyboard();
+    }, 'data-wide');
+    key(row, 'Space', () => typeKey(' '), 'data-space');
+    if (entry.multiline) key(row, 'Return', () => typeKey('\n'));
+    key(row, 'Delete', () => typeKey(null), 'data-wide');
+    keyboard.append(row);
+}
+
+function typeKey(glyph) {
+    let start = entryValue.selectionStart;
+    const end = entryValue.selectionEnd;
+    if (glyph === null && start === end && start > 0) {
+        const preceding = [...entryValue.value.slice(0, start)].at(-1);
+        start -= preceding.length;
+    }
+    if (glyph !== null && entryValue.value.length - (end - start) + glyph.length > entry.limit) return;
+    entryValue.setRangeText(glyph ?? '', start, end, 'end');
+    entryValue.focus({ preventScroll: true });
+}
+
+function openEntry(options) {
+    entry = { ...options, returnTo: deviceScreen };
+    keyboardMode = 'letters';
+    upperCase = false;
+    document.querySelector('#entry-title').textContent = entry.title;
+    document.querySelector('#entry-apply').textContent = entry.actionLabel;
+    entryValue.maxLength = entry.limit;
+    entryValue.value = entry.value;
+    renderKeyboard();
+    showDeviceScreen('entry');
+    entryValue.focus({ preventScroll: true });
+    entryValue.setSelectionRange(entryValue.value.length, entryValue.value.length);
+}
+
+function closeEntry() {
+    showDeviceScreen(entry.returnTo);
+}
+
+const colorChannels = ['red', 'green', 'blue'].map(name => document.querySelector('#color-' + name));
+function currentColor() {
+    return '#' + colorChannels.map(channel => Number(channel.value).toString(16).padStart(2, '0')).join('');
+}
+
+function previewColor() {
+    document.querySelector('#device-color-preview').style.background = currentColor();
+}
+
+function openTextColor() {
+    const color = textColor ?? paletteHex();
+    colorChannels.forEach((channel, i) => { channel.value = Number.parseInt(color.slice(1 + i * 2, 3 + i * 2), 16); });
+    previewColor();
+    showDeviceScreen('color');
 }
 
 function pageDimensions(page) {
@@ -279,20 +413,31 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function openPages() {
-    if (!closeDrafts()) return;
-    storeFrame();
-    updatePanel();
-    render();
-    refreshPagesDialog();
-    pageDialog.showModal();
+    afterDrafts(() => {
+        storeFrame();
+        updatePanel();
+        render();
+        refreshPagesScreen();
+        showDeviceScreen('pages');
+    });
 }
 
-function refreshPagesDialog() {
+function refreshPagesScreen() {
     const page = currentPage();
-    pageTitle.value = page.title;
-    document.querySelector('#dialog-pages').replaceChildren(
-        ...project.pages.map((item, i) => new Option(editLabel(item, i), i)));
-    document.querySelector('#dialog-pages').value = project.page;
+    const pageList = document.querySelector('#page-list');
+    pageList.replaceChildren(...project.pages.map((item, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = editLabel(item, index);
+        button.title = button.textContent;
+        button.setAttribute('aria-pressed', String(index === project.page));
+        button.addEventListener('click', () => {
+            openFrame(index, index === project.page ? project.frame : 0);
+            refreshPagesScreen();
+        });
+        return button;
+    }));
+    pageList.children[project.page]?.scrollIntoView({ block: 'nearest' });
     document.querySelector('#move-page-earlier').disabled = project.page === 0;
     document.querySelector('#move-page-later').disabled = project.page === project.pages.length - 1;
     document.querySelector('#delete-page').disabled = project.pages.length === 1;
@@ -312,7 +457,7 @@ function refreshPagesDialog() {
             project.frame = Math.min(project.frame, frameCount() - 1);
             loadFrame();
             syncWorkspace();
-            refreshPagesDialog();
+            refreshPagesScreen();
             scheduleSave();
             render();
         });
@@ -328,8 +473,8 @@ function addPage(duplicate) {
     if (duplicate) page.title = (editLabel(page, project.page) + ' copy').slice(0, 60);
     project.pages.splice(project.page + 1, 0, page);
     openFrame(project.page + 1, 0);
-    refreshPagesDialog();
-    pageTitle.focus();
+    refreshPagesScreen();
+    document.querySelector('#rename-page').focus();
 }
 
 function movePage(delta) {
@@ -338,14 +483,14 @@ function movePage(delta) {
     project.pages.splice(target, 0, page);
     project.page = target;
     syncWorkspace();
-    refreshPagesDialog();
+    refreshPagesScreen();
     scheduleSave();
 }
 
 function openSave() {
     storeFrame();
     document.querySelector('#draft-save-note').hidden = !(textDraft || bubbleDraft);
-    saveDialog.showModal();
+    showDeviceScreen('save');
 }
 
 function download(blob, filename) {
@@ -456,22 +601,40 @@ async function importProject(file) {
         return;
     }
     storeFrame();
-    if (project.pages.some(page => page.frames.some(hasFrame)) &&
-        !confirm('Replace the open comic with this project? Download your current project first if you want to keep it.')) return;
-    if (!closeDrafts()) return;
-    project = imported;
-    histories.clear();
-    pageView = false;
-    loadFrame();
-    syncWorkspace();
-    render();
-    await persistProject();
-    saveDialog.close();
+    const loadImported = async () => {
+        textDraft = bubbleDraft = null;
+        project = imported;
+        histories.clear();
+        pageView = false;
+        loadFrame();
+        syncWorkspace();
+        render();
+        await persistProject();
+        showDeviceScreen(null);
+    };
+    if (textDraft || bubbleDraft || project.pages.some(page => page.frames.some(hasFrame))) {
+        confirmOnDevice('Open project', 'Replace the open comic? Download the current project first if you want to keep it.',
+            'Replace comic', loadImported);
+    } else {
+        loadImported();
+    }
+}
+
+function backDevice() {
+    if (deviceScreen === 'entry') closeEntry();
+    else if (deviceScreen === 'confirm') showDeviceScreen(confirmReturn);
+    else showDeviceScreen(null);
 }
 
 window.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && deviceScreen) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        backDevice();
+        return;
+    }
     if (!screen || !(e.ctrlKey || e.metaKey) || e.altKey ||
-        document.querySelector('dialog[open]') || e.target.closest?.('input,textarea,select,[contenteditable=true]')) return;
+        deviceScreen || e.target.closest?.('input,textarea,select,[contenteditable=true]')) return;
     const key = e.key.toLowerCase();
     if (key === 's') {
         e.preventDefault();
@@ -482,38 +645,77 @@ window.addEventListener('keydown', e => {
     }
 });
 
-pageSelect.addEventListener('change', () => requestFrame(Number(pageSelect.value), 0));
-frameSelect.addEventListener('change', () => requestFrame(project.page, Number(frameSelect.value)));
+window.addEventListener('resize', positionDevice);
+document.querySelector('#previous-page').addEventListener('click', () => requestFrame(project.page - 1, 0));
+document.querySelector('#next-page').addEventListener('click', () => requestFrame(project.page + 1, 0));
+document.querySelector('#previous-frame').addEventListener('click', () => requestFrame(project.page, project.frame - 1));
+document.querySelector('#next-frame').addEventListener('click', () => requestFrame(project.page, project.frame + 1));
+document.querySelector('#current-page').addEventListener('click', openPages);
+document.querySelector('#current-frame').addEventListener('click', changePageView);
 pageViewButton.addEventListener('click', changePageView);
 document.querySelector('#manage-pages').addEventListener('click', openPages);
 document.querySelector('#save-comic').addEventListener('click', openSave);
-document.querySelector('#dialog-pages').addEventListener('change', e => {
-    openFrame(Number(e.target.value), 0);
-    refreshPagesDialog();
+for (const button of devicePanel.querySelectorAll('[data-back]')) button.addEventListener('click', backDevice);
+document.querySelector('#entry-back').addEventListener('click', closeEntry);
+document.querySelector('#entry-cancel').addEventListener('click', closeEntry);
+document.querySelector('#entry-apply').addEventListener('click', () => {
+    const value = (entry.multiline ? entryValue.value : entryValue.value.replace(/\s*\n\s*/g, ' ')).trim();
+    if (entry.multiline && !value) {
+        entryValue.focus({ preventScroll: true });
+        return;
+    }
+    closeEntry();
+    entry.onApply(value);
 });
-pageTitle.addEventListener('input', () => {
-    currentPage().title = pageTitle.value.trim();
-    const title = editLabel(currentPage(), project.page);
-    pageSelect.options[project.page].textContent = title;
-    document.querySelector('#dialog-pages').options[project.page].textContent = title;
-    scheduleSave();
+entryValue.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !entry.multiline) {
+        e.preventDefault();
+        document.querySelector('#entry-apply').click();
+    }
+});
+document.querySelector('#confirm-cancel').addEventListener('click', backDevice);
+document.querySelector('#confirm-apply').addEventListener('click', () => {
+    const action = confirmAction;
+    showDeviceScreen(confirmReturn);
+    action();
+});
+for (const channel of colorChannels) channel.addEventListener('input', previewColor);
+document.querySelector('#choose-text-color').addEventListener('click', () => {
+    textColor = currentColor();
+    document.querySelector('#text-color-button').style.background = textColor;
+    showDeviceScreen(null);
+    if (textDraft) paintText();
+});
+document.querySelector('#rename-page').addEventListener('click', () => {
+    openEntry({
+        title: 'Page title', value: currentPage().title, limit: 60, multiline: false,
+        actionLabel: 'Apply title',
+        onApply(value) {
+            currentPage().title = value;
+            syncWorkspace();
+            refreshPagesScreen();
+            scheduleSave();
+        }
+    });
 });
 document.querySelector('#add-page').addEventListener('click', () => addPage(false));
 document.querySelector('#duplicate-page').addEventListener('click', () => addPage(true));
 document.querySelector('#move-page-earlier').addEventListener('click', () => movePage(-1));
 document.querySelector('#move-page-later').addEventListener('click', () => movePage(1));
 document.querySelector('#delete-page').addEventListener('click', () => {
-    if (project.pages.length <= 1 || !confirm('Delete this page and its frames?')) return;
-    storeFrame();
-    const [removed] = project.pages.splice(project.page, 1);
-    removed.frames.forEach(frame => histories.delete(frame));
-    project.page = Math.min(project.page, project.pages.length - 1);
-    project.frame = 0;
-    loadFrame();
-    syncWorkspace();
-    refreshPagesDialog();
-    scheduleSave();
-    render();
+    if (project.pages.length <= 1) return;
+    confirmOnDevice('Delete page', 'Delete this page and its frames?', 'Delete page', () => {
+        storeFrame();
+        const [removed] = project.pages.splice(project.page, 1);
+        removed.frames.forEach(frame => histories.delete(frame));
+        project.page = Math.min(project.page, project.pages.length - 1);
+        project.frame = 0;
+        loadFrame();
+        syncWorkspace();
+        refreshPagesScreen();
+        scheduleSave();
+        render();
+    });
 });
 document.querySelector('#save-local').addEventListener('click', persistProject);
 document.querySelector('#export-page').addEventListener('click', exportPage);
