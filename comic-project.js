@@ -8,7 +8,13 @@ const layouts = {
 };
 
 const workspaceNav = document.querySelector('#workspace-nav');
-const pageViewButton = document.querySelector('#page-view');
+const layoutPaper = document.querySelector('#layout-paper');
+const layoutContext = layoutPaper.getContext('2d');
+const layoutName = document.querySelector('#layout-page-name');
+const layoutFrameName = document.querySelector('#layout-frame-name');
+let layoutSelection = 0;
+let layoutPlot;
+let layoutDrag;
 const editStatus = document.querySelector('#edit-status');
 const devicePanel = document.querySelector('#device-panel');
 const layoutChoices = document.querySelector('#layout-choices');
@@ -23,7 +29,6 @@ let confirmAction;
 let confirmReturn;
 const makePage = () => ({ title: '', layout: 'single', frames: [] });
 let project = { version: 1, pages: [makePage()], page: 0, frame: 0 };
-let pageView = false;
 let saveTimer;
 let database;
 let writes = Promise.resolve();
@@ -80,7 +85,6 @@ function openFrame(page, frame) {
     storeFrame();
     project.page = page;
     project.frame = frame;
-    pageView = false;
     loadFrame();
     syncWorkspace();
     scheduleSave();
@@ -93,7 +97,7 @@ function positionDevice() {
     devicePanel.style.transform = 'translate(' + (rect.left + 22 * scale) + 'px,' +
         (rect.top + 95 * scale) + 'px) scale(' + scale + ')';
     workspaceNav.style.transform = 'translate(' + (rect.left + 1009 * scale) + 'px,' +
-        (rect.top + 360 * scale) + 'px) scale(' + scale + ')';
+        (rect.top + 389 * scale) + 'px) scale(' + scale + ')';
 }
 
 function showDeviceScreen(name) {
@@ -107,6 +111,7 @@ function showDeviceScreen(name) {
         positionDevice();
         const section = document.querySelector('#' + name + '-screen');
         section.scrollTop = 0;
+        if (name === 'layout') renderLayoutEditor();
         section.querySelector('button')?.focus({ preventScroll: true });
     }
 }
@@ -124,6 +129,7 @@ function afterDrafts(action) {
     if (textDraft || bubbleDraft) {
         confirmOnDevice('Unplaced artwork', 'Discard the unplaced text or bubble?', 'Discard', () => {
             textDraft = bubbleDraft = null;
+            captionText = '';
             action();
         });
     } else {
@@ -143,16 +149,9 @@ function syncWorkspace() {
     workspaceNav.hidden = !screen || Boolean(textDraft || bubbleDraft);
     if (!screen) return;
     positionDevice();
-    const pageButton = document.querySelector('#current-page');
-    pageButton.textContent = 'Page ' + (project.page + 1);
-    pageButton.title = editLabel(currentPage(), project.page);
-    document.querySelector('#current-frame').textContent = 'Frame ' + (project.frame + 1);
-    document.querySelector('#previous-page').disabled = project.page === 0;
-    document.querySelector('#next-page').disabled = project.page === project.pages.length - 1;
+    document.querySelector('#frame-counter').textContent = 'Frame ' + (project.frame + 1) + ' / ' + frameCount();
     document.querySelector('#previous-frame').disabled = project.frame === 0;
     document.querySelector('#next-frame').disabled = project.frame === frameCount() - 1;
-    pageViewButton.textContent = pageView ? 'Edit frame' : 'Page view';
-    canvas.setAttribute('aria-label', pageView ? 'Comic page preview' : 'SKICAK touch drawing simulator');
     updatePanel();
 }
 
@@ -162,20 +161,6 @@ function leaveSketch() {
         screen = false;
         syncWorkspace();
         updatePanel();
-        render();
-    });
-}
-
-function openHeaderAction(x) {
-    if (x >= 1184) openPages();
-    else openSave();
-}
-
-function changePageView() {
-    afterDrafts(() => {
-        storeFrame();
-        pageView = !pageView;
-        syncWorkspace();
         render();
     });
 }
@@ -285,8 +270,35 @@ function frameOrigin(index, dimensions) {
     ];
 }
 
-let exportLayer;
-function drawComicPage(context, page, destination, selectedIndex = -1) {
+function frameRect(page, index, dimensions = pageDimensions(page)) {
+    if (page.positions?.[index]) return page.positions[index];
+    const [x, y] = frameOrigin(index, dimensions);
+    return { x, y, width: W, height: H };
+}
+
+const frameLayers = new WeakMap();
+function frameLayer(frame) {
+    const cached = frameLayers.get(frame);
+    if (cached?.ink === frame.ink && cached?.tone === frame.tone) return cached.layer;
+    const layer = cached?.layer ?? document.createElement('canvas');
+    layer.width = W;
+    layer.height = H;
+    const context = layer.getContext('2d');
+    const pixels = context.createImageData(W, H);
+    for (let p = 0; p < N; p++) {
+        const color = frame.ink && frame.ink[p] !== E ? frame.ink[p] : frame.tone?.[p] ?? E;
+        if (color === E) continue;
+        pixels.data[p * 4] = (color >> 11) * 255 / 31;
+        pixels.data[p * 4 + 1] = ((color >> 5) & 63) * 255 / 63;
+        pixels.data[p * 4 + 2] = (color & 31) * 255 / 31;
+        pixels.data[p * 4 + 3] = 255;
+    }
+    context.putImageData(pixels, 0, 0);
+    frameLayers.set(frame, { layer, ink: frame.ink, tone: frame.tone });
+    return layer;
+}
+
+function drawComicPage(context, page, destination) {
     const dimensions = pageDimensions(page);
     const { width, height } = dimensions;
     const scale = Math.min(destination.width / width, destination.height / height);
@@ -297,53 +309,167 @@ function drawComicPage(context, page, destination, selectedIndex = -1) {
     context.scale(scale, scale);
     context.fillStyle = '#fff1d2';
     context.fillRect(0, 0, width, height);
-    exportLayer ??= document.createElement('canvas');
-    exportLayer.width = W;
-    exportLayer.height = H;
-    const layer = exportLayer.getContext('2d');
     for (let i = 0; i < frameCount(page); i++) {
-        const [left, top] = frameOrigin(i, dimensions);
+        const rect = frameRect(page, i, dimensions);
         const frame = page.frames[i];
-        context.drawImage(blankPaper, left, top);
+        context.drawImage(blankPaper, rect.x, rect.y, rect.width, rect.height);
         if (hasFrame(frame)) {
-            const pixels = layer.createImageData(W, H);
-            for (let p = 0; p < N; p++) {
-                const color = frame.ink && frame.ink[p] !== E ? frame.ink[p] : frame.tone?.[p] ?? E;
-                if (color === E) continue;
-                pixels.data[p * 4] = (color >> 11) * 255 / 31;
-                pixels.data[p * 4 + 1] = ((color >> 5) & 63) * 255 / 63;
-                pixels.data[p * 4 + 2] = (color & 31) * 255 / 31;
-                pixels.data[p * 4 + 3] = 255;
-            }
-            layer.putImageData(pixels, 0, 0);
-            context.drawImage(exportLayer, left, top);
+            const fit = Math.min(rect.width / W, rect.height / H);
+            const left = rect.x + (rect.width - W * fit) / 2;
+            const top = rect.y + (rect.height - H * fit) / 2;
+            context.drawImage(frameLayer(frame), left, top, W * fit, H * fit);
         }
-        context.lineWidth = i === selectedIndex ? 8 : 4;
-        context.strokeStyle = i === selectedIndex ? '#a2651e' : '#34271b';
-        context.strokeRect(left, top, W, H);
+        context.lineWidth = 4;
+        context.strokeStyle = '#34271b';
+        context.strokeRect(rect.x, rect.y, rect.width, rect.height);
     }
     context.restore();
-    return { x, y, scale, dimensions };
+    return { x, y, scale };
 }
 
-let pagePreview;
-function renderPageView() {
-    ctx.fillStyle = '#bc9d71';
-    ctx.fillRect(X, Y, W, H);
-    pagePreview = drawComicPage(ctx, currentPage(), { x: X + 8, y: Y + 8, width: W - 16, height: H - 16 }, project.frame);
+function openLayout() {
+    afterDrafts(() => {
+        storeFrame();
+        layoutSelection = project.frame;
+        updatePanel();
+        render();
+        showDeviceScreen('layout');
+    });
 }
 
-function selectPreviewFrame(x, y) {
-    const { x: left, y: top, scale, dimensions } = pagePreview;
-    const px = (x - left) / scale, py = (y - top) / scale;
-    for (let i = 0; i < frameCount(); i++) {
-        const [fx, fy] = frameOrigin(i, dimensions);
-        if (px >= fx && px < fx + W && py >= fy && py < fy + H) {
-            requestFrame(project.page, i);
-            return;
+function selectedFramePixels() {
+    const rect = frameRect(currentPage(), layoutSelection);
+    const { x, y, scale } = layoutPlot;
+    return {
+        x: x + rect.x * scale, y: y + rect.y * scale,
+        width: rect.width * scale, height: rect.height * scale
+    };
+}
+
+function renderLayoutEditor() {
+    if (deviceScreen !== 'layout') return;
+    const page = currentPage();
+    layoutSelection = clamp(layoutSelection, 0, frameCount() - 1);
+    layoutName.textContent = editLabel(page, project.page);
+    layoutFrameName.textContent = 'Frame ' + (layoutSelection + 1) + ' / ' + frameCount();
+    document.querySelector('#previous-page').disabled = project.page === 0;
+    document.querySelector('#next-page').disabled = project.page === project.pages.length - 1;
+    document.querySelector('#layout-previous-frame').disabled = layoutSelection === 0;
+    document.querySelector('#layout-next-frame').disabled = layoutSelection === frameCount() - 1;
+    document.querySelector('#reset-layout-frame').disabled = !page.positions?.[layoutSelection];
+    layoutContext.fillStyle = '#bb9c71';
+    layoutContext.fillRect(0, 0, layoutPaper.width, layoutPaper.height);
+    layoutPlot = drawComicPage(layoutContext, page, {
+        x: 26, y: 25, width: layoutPaper.width - 52, height: layoutPaper.height - 50
+    });
+    const selection = selectedFramePixels();
+    layoutContext.lineWidth = 3;
+    layoutContext.strokeStyle = '#a36724';
+    layoutContext.strokeRect(selection.x, selection.y, selection.width, selection.height);
+    layoutContext.fillStyle = '#ffcf45';
+    const right = selection.x + selection.width;
+    const bottom = selection.y + selection.height;
+    layoutContext.fillRect(right - 16, bottom - 16, 32, 32);
+    layoutContext.strokeStyle = '#39261a';
+    layoutContext.strokeRect(right - 16, bottom - 16, 32, 32);
+    layoutContext.beginPath();
+    layoutContext.moveTo(right - 7, bottom + 7);
+    layoutContext.lineTo(right + 7, bottom - 7);
+    layoutContext.moveTo(right + 1, bottom + 7);
+    layoutContext.lineTo(right + 7, bottom + 1);
+    layoutContext.stroke();
+}
+
+function layoutPoint(event) {
+    const bounds = layoutPaper.getBoundingClientRect();
+    const scaleX = bounds.width / layoutPaper.offsetWidth, scaleY = bounds.height / layoutPaper.offsetHeight;
+    return [
+        ((event.clientX - bounds.left) / scaleX - layoutPaper.clientLeft) * layoutPaper.width / layoutPaper.clientWidth,
+        ((event.clientY - bounds.top) / scaleY - layoutPaper.clientTop) * layoutPaper.height / layoutPaper.clientHeight
+    ];
+}
+
+function adjustFrame(original, dx, dy, resize) {
+    const page = currentPage();
+    const dimensions = pageDimensions(page);
+    const limitX = dimensions.width - dimensions.border;
+    const limitY = dimensions.height - dimensions.border;
+    const next = { ...original };
+    if (resize) {
+        next.width = clamp(original.width + dx, Math.min(150, limitX - original.x), limitX - original.x);
+        next.height = clamp(original.height + dy, Math.min(110, limitY - original.y), limitY - original.y);
+    } else {
+        next.x = clamp(original.x + dx, dimensions.border, limitX - original.width);
+        next.y = clamp(original.y + dy, dimensions.border, limitY - original.height);
+    }
+    if (Object.keys(next).every(key => next[key] === frameRect(page, layoutSelection, dimensions)[key])) return false;
+    (page.positions ??= [])[layoutSelection] = next;
+    renderLayoutEditor();
+    return true;
+}
+
+layoutPaper.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || layoutDrag) return;
+    const [x, y] = layoutPoint(event);
+    const selected = selectedFramePixels();
+    const resize = Math.abs(x - selected.x - selected.width) <= 32 &&
+        Math.abs(y - selected.y - selected.height) <= 32;
+    if (!resize) {
+        const px = (x - layoutPlot.x) / layoutPlot.scale, py = (y - layoutPlot.y) / layoutPlot.scale;
+        let found = -1;
+        for (let i = frameCount() - 1; i >= 0; i--) {
+            const rect = frameRect(currentPage(), i);
+            if (px >= rect.x && px <= rect.x + rect.width && py >= rect.y && py <= rect.y + rect.height) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) return;
+        layoutSelection = found;
+        renderLayoutEditor();
+    }
+    layoutDrag = {
+        id: event.pointerId, x, y, resize, changed: false,
+        original: frameRect(currentPage(), layoutSelection),
+        previous: currentPage().positions?.[layoutSelection]
+    };
+    layoutPaper.setPointerCapture(event.pointerId);
+});
+
+layoutPaper.addEventListener('pointermove', event => {
+    if (event.pointerId !== layoutDrag?.id) return;
+    const [x, y] = layoutPoint(event);
+    const { scale } = layoutPlot;
+    const changed = adjustFrame(layoutDrag.original, (x - layoutDrag.x) / scale,
+        (y - layoutDrag.y) / scale, layoutDrag.resize);
+    layoutDrag.changed ||= changed;
+});
+
+function finishLayoutDrag(event) {
+    if (event.pointerId !== layoutDrag?.id) return;
+    if (layoutDrag.changed) {
+        if (event.type === 'pointerup') scheduleSave();
+        else {
+            currentPage().positions[layoutSelection] = layoutDrag.previous ?? null;
+            renderLayoutEditor();
         }
     }
+    layoutDrag = null;
 }
+
+for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    layoutPaper.addEventListener(name, finishLayoutDrag);
+}
+
+layoutPaper.addEventListener('keydown', event => {
+    const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const delta = arrows[event.key];
+    if (!delta) return;
+    event.preventDefault();
+    if (adjustFrame(frameRect(currentPage(), layoutSelection), delta[0] * 12, delta[1] * 12, event.shiftKey)) {
+        scheduleSave();
+    }
+});
 
 function storage() {
     if (!database) {
@@ -413,13 +539,8 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function openPages() {
-    afterDrafts(() => {
-        storeFrame();
-        updatePanel();
-        render();
-        refreshPagesScreen();
-        showDeviceScreen('pages');
-    });
+    refreshPagesScreen();
+    showDeviceScreen('pages');
 }
 
 function refreshPagesScreen() {
@@ -433,6 +554,7 @@ function refreshPagesScreen() {
         button.setAttribute('aria-pressed', String(index === project.page));
         button.addEventListener('click', () => {
             openFrame(index, index === project.page ? project.frame : 0);
+            layoutSelection = project.frame;
             refreshPagesScreen();
         });
         return button;
@@ -452,14 +574,25 @@ function refreshPagesScreen() {
         button.setAttribute('aria-pressed', String(page.layout === key));
         button.append(preview, layout.label);
         button.addEventListener('click', () => {
-            storeFrame();
-            page.layout = key;
-            project.frame = Math.min(project.frame, frameCount() - 1);
-            loadFrame();
-            syncWorkspace();
-            refreshPagesScreen();
-            scheduleSave();
-            render();
+            if (page.layout === key) return;
+            const applyPreset = () => {
+                storeFrame();
+                page.layout = key;
+                delete page.positions;
+                project.frame = Math.min(project.frame, frameCount() - 1);
+                layoutSelection = project.frame;
+                loadFrame();
+                syncWorkspace();
+                refreshPagesScreen();
+                scheduleSave();
+                render();
+            };
+            if (page.positions?.some(Boolean)) {
+                confirmOnDevice('Use layout preset', 'Replace the custom frame positions with this preset? Frame artwork is kept.',
+                    'Use preset', applyPreset);
+            } else {
+                applyPreset();
+            }
         });
         layoutChoices.append(button);
     }
@@ -473,6 +606,7 @@ function addPage(duplicate) {
     if (duplicate) page.title = (editLabel(page, project.page) + ' copy').slice(0, 60);
     project.pages.splice(project.page + 1, 0, page);
     openFrame(project.page + 1, 0);
+    layoutSelection = 0;
     refreshPagesScreen();
     document.querySelector('#rename-page').focus();
 }
@@ -564,13 +698,28 @@ function exportProject() {
     const file = {
         format: 'SKICAK', version: 1, page: project.page, frame: project.frame,
         pages: project.pages.map(page => ({
-            title: page.title, layout: page.layout,
+            title: page.title, layout: page.layout, positions: page.positions,
             frames: Array.from(page.frames, frame => frame ? {
                 ink: encodePixels(frame.ink), tone: encodePixels(frame.tone)
             } : null)
         }))
     };
     download(new Blob([JSON.stringify(file)], { type: 'application/json' }), 'comic.skicak.json');
+}
+
+function importPositions(page) {
+    if (page.positions === undefined) return undefined;
+    if (!Array.isArray(page.positions) || page.positions.length > frameCount(page)) throw new Error('Invalid frame layout');
+    const limits = pageDimensions(page);
+    return page.positions.map(rect => {
+        if (rect === null) return null;
+        if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) ||
+            rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 ||
+            rect.x + rect.width > limits.width + .01 || rect.y + rect.height > limits.height + .01) {
+            throw new Error('Invalid frame dimensions');
+        }
+        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    });
 }
 
 async function importProject(file) {
@@ -588,6 +737,7 @@ async function importProject(file) {
             return {
                 title: typeof page.title === 'string' ? page.title.slice(0, 60) : '',
                 layout: page.layout,
+                positions: importPositions(page),
                 frames: page.frames.map(frame => frame ? {
                     ink: decodePixels(frame.ink), tone: decodePixels(frame.tone)
                 } : null)
@@ -603,16 +753,16 @@ async function importProject(file) {
     storeFrame();
     const loadImported = async () => {
         textDraft = bubbleDraft = null;
+        captionText = '';
         project = imported;
         histories.clear();
-        pageView = false;
-        loadFrame();
+            loadFrame();
         syncWorkspace();
         render();
         await persistProject();
         showDeviceScreen(null);
     };
-    if (textDraft || bubbleDraft || project.pages.some(page => page.frames.some(hasFrame))) {
+    if (textDraft || bubbleDraft || project.pages.some(page => page.frames.some(hasFrame) || page.positions?.some(Boolean))) {
         confirmOnDevice('Open project', 'Replace the open comic? Download the current project first if you want to keep it.',
             'Replace comic', loadImported);
     } else {
@@ -623,6 +773,7 @@ async function importProject(file) {
 function backDevice() {
     if (deviceScreen === 'entry') closeEntry();
     else if (deviceScreen === 'confirm') showDeviceScreen(confirmReturn);
+    else if (deviceScreen === 'pages') showDeviceScreen('layout');
     else showDeviceScreen(null);
 }
 
@@ -639,21 +790,42 @@ window.addEventListener('keydown', e => {
     if (key === 's') {
         e.preventDefault();
         openSave();
-    } else if (!pageView && !textDraft && !bubbleDraft && (key === 'z' || key === 'y')) {
+    } else if (!textDraft && !bubbleDraft && (key === 'z' || key === 'y')) {
         e.preventDefault();
         undo(key === 'y' || e.shiftKey);
     }
 });
 
 window.addEventListener('resize', positionDevice);
-document.querySelector('#previous-page').addEventListener('click', () => requestFrame(project.page - 1, 0));
-document.querySelector('#next-page').addEventListener('click', () => requestFrame(project.page + 1, 0));
+function switchLayoutPage(delta) {
+    openFrame(project.page + delta, 0);
+    layoutSelection = 0;
+    renderLayoutEditor();
+}
+
+document.querySelector('#previous-page').addEventListener('click', () => switchLayoutPage(-1));
+document.querySelector('#next-page').addEventListener('click', () => switchLayoutPage(1));
 document.querySelector('#previous-frame').addEventListener('click', () => requestFrame(project.page, project.frame - 1));
 document.querySelector('#next-frame').addEventListener('click', () => requestFrame(project.page, project.frame + 1));
-document.querySelector('#current-page').addEventListener('click', openPages);
-document.querySelector('#current-frame').addEventListener('click', changePageView);
-pageViewButton.addEventListener('click', changePageView);
-document.querySelector('#save-comic').addEventListener('click', openSave);
+document.querySelector('#open-layout').addEventListener('click', openLayout);
+document.querySelector('#manage-pages').addEventListener('click', openPages);
+document.querySelector('#edit-layout-frame').addEventListener('click', () => {
+    openFrame(project.page, layoutSelection);
+    showDeviceScreen(null);
+});
+document.querySelector('#layout-previous-frame').addEventListener('click', () => {
+    layoutSelection--;
+    renderLayoutEditor();
+});
+document.querySelector('#layout-next-frame').addEventListener('click', () => {
+    layoutSelection++;
+    renderLayoutEditor();
+});
+document.querySelector('#reset-layout-frame').addEventListener('click', () => {
+    currentPage().positions[layoutSelection] = null;
+    renderLayoutEditor();
+    scheduleSave();
+});
 for (const button of devicePanel.querySelectorAll('[data-back]')) button.addEventListener('click', backDevice);
 document.querySelector('#entry-cancel').addEventListener('click', closeEntry);
 document.querySelector('#entry-apply').addEventListener('click', () => {
@@ -708,6 +880,7 @@ document.querySelector('#delete-page').addEventListener('click', () => {
         removed.frames.forEach(frame => histories.delete(frame));
         project.page = Math.min(project.page, project.pages.length - 1);
         project.frame = 0;
+        layoutSelection = 0;
         loadFrame();
         syncWorkspace();
         refreshPagesScreen();
