@@ -4,9 +4,12 @@
     const panel = document.querySelector('#prague-map');
     const plot = panel.querySelector('#prague-plot');
     const ctx = plot.getContext('2d');
+    const aerialCanvas = document.createElement('canvas');
+    const aerialContext = aerialCanvas.getContext('2d');
     const message = panel.querySelector('#prague-status');
     const placeList = panel.querySelector('#prague-places');
     const placesButton = panel.querySelector('#prague-find');
+    const layerButton = panel.querySelector('#prague-layer');
     const width = plot.width, height = plot.height;
     const minScale = .025, maxScale = 4.2, initialScale = .072;
     const paper = '#f6e5ce', cream = '#fff0cd', ink = '#30251c', red = '#a64b34';
@@ -21,7 +24,7 @@
         if (!('serviceWorker' in navigator) || !('caches' in window)) return;
         const markReady = async () => {
             if (navigator.serviceWorker.controller?.scriptURL !== workerUrl ||
-                !(await caches.match(asset('prague-map.js?v=3')))) return false;
+                !(await caches.match(asset('PRAGUE.PGA')))) return false;
             offlineStatus.textContent = 'Offline ready';
             return true;
         };
@@ -40,7 +43,7 @@
         }
     }
 
-    let data, detail, pending, selected = -1, x, y, scale = initialScale, redraw;
+    let data, detail, aerial, showAerial = true, pending, selected = -1, x, y, scale = initialScale, redraw;
     let drag, pinch;
     const pointers = new Map();
     const clamp = (v, min, max) => Math.min(Math.max(v, min), max);
@@ -140,6 +143,73 @@
         }
     }
 
+    function openAerial(buffer) {
+        const view = new DataView(buffer);
+        if (view.byteLength < 16 || view.getUint32(0) !== 0x50524131) throw new Error('Invalid aerial atlas');
+        const side = view.getUint16(4,true), levels = view.getUint16(6,true);
+        const entries = view.getUint32(8,true), bytes = view.getUint32(12,true);
+        const index = 16+levels*20, payload = index+entries*8;
+        if (side < 32 || side > 512 || !levels || levels > 8 || entries > 8192 ||
+            payload+bytes !== buffer.byteLength) throw new Error('Invalid aerial atlas');
+        const layers = [];
+        for (let offset=16; offset<index; offset+=20) {
+            const values = Array.from({length:8},(_,i) => view.getUint16(offset+i*2,true));
+            const [x,y,w,h,width,height,columns,rows] = values;
+            const first = view.getUint32(offset+16,true);
+            if (!w || !h || !width || !height || columns !== Math.ceil(width/side) ||
+                rows !== Math.ceil(height/side) || first+columns*rows > entries) throw new Error('Invalid aerial layer');
+            layers.push({x,y,w,h,width,height,columns,rows,first});
+        }
+        for (let offset=index; offset<payload; offset+=8) {
+            const tile = view.getUint32(offset,true), size = view.getUint32(offset+4,true);
+            if (!size || tile+size > bytes) throw new Error('Invalid aerial tile');
+        }
+        return {layers,side,view,index,payload,tiles:new Map()};
+    }
+
+    function drawAerial(left,top,right,bottom,tx,ty) {
+        const {layers,side,view,index,payload,tiles} = aerial;
+        const visible = new Set();
+        for (const [i,l] of layers.entries()) {
+            if (i && scale < (l.w === data.size[0] ? .085 : l.w < 4000 ? .55 : .16)) continue;
+            const mx = l.w/l.width, my = l.h/l.height;
+            const c0 = Math.max(0,Math.floor((left-l.x)/(side*mx)));
+            const r0 = Math.max(0,Math.floor((top-l.y)/(side*my)));
+            const c1 = Math.min(l.columns-1,Math.floor((right-l.x)/(side*mx)));
+            const r1 = Math.min(l.rows-1,Math.floor((bottom-l.y)/(side*my)));
+            if (r1 < r0 || c1 < c0) continue;
+            const px = c0*side, py = r0*side;
+            const sw = Math.min(l.width,(c1+1)*side)-px;
+            const sh = Math.min(l.height,(r1+1)*side)-py;
+            if (aerialCanvas.width < sw) aerialCanvas.width = sw;
+            if (aerialCanvas.height < sh) aerialCanvas.height = sh;
+            aerialContext.clearRect(0,0,sw,sh);
+            let painted = false;
+            for (let row=r0; row<=r1; ++row) for (let col=c0; col<=c1; ++col) {
+                const id = l.first+row*l.columns+col;
+                visible.add(id);
+                const image = tiles.get(id);
+                if (image) {
+                    aerialContext.drawImage(image,col*side-px,row*side-py);
+                    painted = true;
+                } else if (!tiles.has(id)) {
+                    const entry = index+id*8;
+                    const start = payload+view.getUint32(entry,true), size = view.getUint32(entry+4,true);
+                    tiles.set(id,null);
+                    createImageBitmap(new Blob([new Uint8Array(view.buffer,start,size)],{type:'image/jpeg'}))
+                        .then(bitmap => { tiles.set(id,bitmap); schedule(); }, () => {});
+                }
+            }
+            // Join the JPEGs before scaling so interpolation crosses tile boundaries.
+            if (painted) ctx.drawImage(aerialCanvas,0,0,sw,sh,tx(l.x+px*mx),ty(l.y+py*my),
+                sw*mx*scale,sh*my*scale);
+        }
+        for (const [id,image] of tiles) {
+            if (tiles.size <= 150) break;
+            if (image && !visible.has(id)) { image.close(); tiles.delete(id); }
+        }
+    }
+
     function draw() {
         const left = x - width / (2 * scale), top = y - height / (2 * scale);
         const right = left + width / scale, bottom = top + height / scale;
@@ -147,54 +217,57 @@
         ctx.fillStyle = paper;
         ctx.fillRect(0, 0, width, height);
 
-        for (const [ax,ay,bx,by,cx,cy,water] of data.areas) {
-            if (Math.max(ax,bx,cx) < left || Math.min(ax,bx,cx) > right ||
-                Math.max(ay,by,cy) < top || Math.min(ay,by,cy) > bottom) continue;
-            ctx.fillStyle = water ? '#93b7c8' : '#cbd3a0';
-            ctx.beginPath();
-            ctx.moveTo(tx(ax),ty(ay));
-            ctx.lineTo(tx(bx),ty(by));
-            ctx.lineTo(tx(cx),ty(cy));
-            ctx.fill();
-        }
-
-        if (detail && scale >= .25) {
-            detailTiles(left,top,right,bottom,(type,ox,oy,coordinates) => {
-                if (type>1) return;
+        if (showAerial && aerial) drawAerial(left,top,right,bottom,tx,ty);
+        else {
+            for (const [ax,ay,bx,by,cx,cy,water] of data.areas) {
+                if (Math.max(ax,bx,cx) < left || Math.min(ax,bx,cx) > right ||
+                    Math.max(ay,by,cy) < top || Math.min(ay,by,cy) > bottom) continue;
+                ctx.fillStyle = water ? '#93b7c8' : '#cbd3a0';
                 ctx.beginPath();
-                ctx.moveTo(tx(ox+coordinates[0]),ty(oy+coordinates[1]));
-                for (let i=2;i<coordinates.length;i+=2) ctx.lineTo(tx(ox+coordinates[i]),ty(oy+coordinates[i+1]));
-                if (type === 0) {
-                    ctx.closePath();
-                    ctx.fillStyle = '#d9ac98';
-                    ctx.fill();
-                    if (scale >= .8) {
-                        ctx.strokeStyle='#bd846f';
-                        ctx.lineWidth=.85;
+                ctx.moveTo(tx(ax),ty(ay));
+                ctx.lineTo(tx(bx),ty(by));
+                ctx.lineTo(tx(cx),ty(cy));
+                ctx.fill();
+            }
+
+            if (detail && scale >= .25) {
+                detailTiles(left,top,right,bottom,(type,ox,oy,coordinates) => {
+                    if (type>1) return;
+                    ctx.beginPath();
+                    ctx.moveTo(tx(ox+coordinates[0]),ty(oy+coordinates[1]));
+                    for (let i=2;i<coordinates.length;i+=2) ctx.lineTo(tx(ox+coordinates[i]),ty(oy+coordinates[i+1]));
+                    if (type === 0) {
+                        ctx.closePath();
+                        ctx.fillStyle = '#d9ac98';
+                        ctx.fill();
+                        if (scale >= .8) {
+                            ctx.strokeStyle='#bd846f';
+                            ctx.lineWidth=.85;
+                            ctx.stroke();
+                        }
+                    } else {
+                        ctx.strokeStyle='#a89277';
+                        ctx.lineWidth=scale > 1 ? 1.45 : 1;
                         ctx.stroke();
                     }
-                } else {
-                    ctx.strokeStyle='#a89277';
-                    ctx.lineWidth=scale > 1 ? 1.45 : 1;
-                    ctx.stroke();
-                }
-            });
-        }
-
-        let previous = -1;
-        for (const [l,t,r,b,first,count,style] of data.paths) {
-            if (scale < roads[style][1] || r < left || l > right || b < top || t > bottom) continue;
-            if (style !== previous) {
-                if (previous !== -1) ctx.stroke();
-                ctx.strokeStyle = roads[style][0];
-                ctx.lineWidth = roads[style][2] + (scale > 1 ? 2 : 0);
-                ctx.beginPath();
-                previous = style;
+                });
             }
-            ctx.moveTo(tx(data.points[first*2]),ty(data.points[first*2+1]));
-            for (let i=first+1;i<first+count;i++) ctx.lineTo(tx(data.points[i*2]),ty(data.points[i*2+1]));
+
+            let previous = -1;
+            for (const [l,t,r,b,first,count,style] of data.paths) {
+                if (scale < roads[style][1] || r < left || l > right || b < top || t > bottom) continue;
+                if (style !== previous) {
+                    if (previous !== -1) ctx.stroke();
+                    ctx.strokeStyle = roads[style][0];
+                    ctx.lineWidth = roads[style][2] + (scale > 1 ? 2 : 0);
+                    ctx.beginPath();
+                    previous = style;
+                }
+                ctx.moveTo(tx(data.points[first*2]),ty(data.points[first*2+1]));
+                for (let i=first+1;i<first+count;i++) ctx.lineTo(tx(data.points[i*2]),ty(data.points[i*2+1]));
+            }
+            if (previous !== -1) ctx.stroke();
         }
-        if (previous !== -1) ctx.stroke();
 
         ctx.lineWidth = 1;
         ctx.strokeStyle = '#926e51';
@@ -336,6 +409,18 @@
     }
     placesButton.onclick = () => { if (data) showPlaces(placeList.hidden); };
 
+    function updateLayer() {
+        layerButton.textContent = showAerial ? 'Street map' : 'Comic aerial';
+        panel.querySelector('#prague-aerial-key').hidden = !showAerial;
+        panel.querySelector('#prague-street-key').hidden = showAerial;
+    }
+    layerButton.onclick = () => {
+        if (!aerial) return;
+        showAerial = !showAerial;
+        updateLayer();
+        showPlaces(false);
+    };
+
     function resize() {
         if (panel.hidden) return;
         const rect = document.querySelector('#screen').getBoundingClientRect();
@@ -358,10 +443,17 @@
             fetch(asset('PRAGUE.PMD')).then(response => {
                 if (!response.ok) throw new Error('Street detail unavailable');
                 return response.arrayBuffer();
-            }).then(openDetail)
+            }).then(openDetail),
+            fetch(asset('PRAGUE.PGA')).then(response => {
+                if (!response.ok) throw new Error('Aerial map unavailable');
+                return response.arrayBuffer();
+            }).then(openAerial).catch(() => null)
         ]);
         try {
-            [data, detail] = await pending;
+            [data, detail, aerial] = await pending;
+            showAerial = Boolean(aerial);
+            layerButton.disabled = !aerial;
+            updateLayer();
             center();
             for (const [index,[px,py,,name]] of data.places.entries()) {
                 const button = document.createElement('button');
