@@ -1,0 +1,526 @@
+const layouts = {
+    single: { label: 'Single panel', columns: 1, rows: 1 },
+    across: { label: 'Two across', columns: 2, rows: 1 },
+    stacked: { label: 'Two stacked', columns: 1, rows: 2 },
+    strip: { label: 'Three-panel strip', columns: 3, rows: 1 },
+    grid: { label: 'Four-panel grid', columns: 2, rows: 2 },
+    six: { label: 'Six-panel grid', columns: 2, rows: 3 }
+};
+
+const workspaceNav = document.querySelector('#workspace-nav');
+const pageSelect = document.querySelector('#page-select');
+const frameSelect = document.querySelector('#frame-select');
+const pageViewButton = document.querySelector('#page-view');
+const editStatus = document.querySelector('#edit-status');
+const pageDialog = document.querySelector('#pages-dialog');
+const saveDialog = document.querySelector('#save-dialog');
+const pageTitle = document.querySelector('#page-title');
+const layoutChoices = document.querySelector('#layout-choices');
+const fileInput = document.querySelector('#project-file');
+const makePage = () => ({ title: '', layout: 'single', frames: [] });
+let project = { version: 1, pages: [makePage()], page: 0, frame: 0 };
+let pageView = false;
+let saveTimer;
+let database;
+let writes = Promise.resolve();
+let saveGeneration = 0;
+const histories = new Map();
+
+function currentPage() {
+    return project.pages[project.page];
+}
+
+function frameCount(page = currentPage()) {
+    const { columns, rows } = layouts[page.layout];
+    return columns * rows;
+}
+
+function hasFrame(frame) {
+    return Boolean(frame?.ink || frame?.tone);
+}
+
+function storeFrame() {
+    if (!screen) return;
+    const frames = currentPage().frames;
+    const frame = frames[project.frame] ?? (frames[project.frame] = {});
+    if (frame.dirty) {
+        frame.ink = ink.some(pixel => pixel !== E) ? ink.slice() : null;
+        frame.tone = tone.some(pixel => pixel !== E) ? tone.slice() : null;
+        delete frame.dirty;
+    }
+}
+
+function frameHistory(frame = currentPage().frames[project.frame]) {
+    if (!histories.has(frame)) {
+        if (histories.size >= 8) histories.delete(histories.keys().next().value);
+        histories.set(frame, { undo: [], redo: [] });
+    }
+    return histories.get(frame);
+}
+
+function loadFrame() {
+    const frames = currentPage().frames;
+    const frame = frames[project.frame] ?? (frames[project.frame] = {});
+    ink.fill(E);
+    tone.fill(E);
+    if (frame.ink) ink.set(frame.ink);
+    if (frame.tone) tone.set(frame.tone);
+    selected = false;
+    mask.fill(0);
+    last = null;
+    zoom = 1;
+    vx = vy = 0;
+}
+
+function openFrame(page, frame) {
+    storeFrame();
+    project.page = page;
+    project.frame = frame;
+    pageView = false;
+    loadFrame();
+    syncWorkspace();
+    scheduleSave();
+    render();
+}
+
+function closeDrafts() {
+    if ((textDraft || bubbleDraft) && !window.confirm('Discard the unplaced text or bubble?')) return false;
+    textDraft = bubbleDraft = null;
+    return true;
+}
+
+function requestFrame(page, frame) {
+    if (!closeDrafts()) {
+        syncWorkspace();
+        return;
+    }
+    openFrame(page, frame);
+}
+
+function editLabel(page, index) {
+    return page.title || 'Page ' + (index + 1);
+}
+
+function syncWorkspace() {
+    workspaceNav.hidden = !screen;
+    document.querySelector('#workspace').classList.toggle('editing', screen);
+    if (!screen) return;
+    pageSelect.replaceChildren(...project.pages.map((page, i) => new Option(editLabel(page, i), i)));
+    pageSelect.value = project.page;
+    frameSelect.replaceChildren(...Array.from({ length: frameCount() }, (_, i) => new Option('Frame ' + (i + 1), i)));
+    frameSelect.value = project.frame;
+    pageViewButton.textContent = pageView ? 'Edit frame' : 'Page view';
+    canvas.setAttribute('aria-label', pageView ? 'Comic page preview' : 'SKICAK touch drawing simulator');
+    updatePanel();
+}
+
+function leaveSketch() {
+    if (!closeDrafts()) return;
+    storeFrame();
+    screen = false;
+    syncWorkspace();
+    updatePanel();
+    render();
+}
+
+function openHeaderAction(x) {
+    if (x >= 1184) openPages();
+    else openSave();
+}
+
+function changePageView() {
+    if (!closeDrafts()) return;
+    storeFrame();
+    pageView = !pageView;
+    syncWorkspace();
+    render();
+}
+
+function pageDimensions(page) {
+    const { rows, columns } = layouts[page.layout];
+    const border = 24, gap = 16;
+    return { rows, columns, border, gap,
+        width: columns * W + (columns - 1) * gap + 2 * border,
+        height: rows * H + (rows - 1) * gap + 2 * border };
+}
+
+function frameOrigin(index, dimensions) {
+    return [
+        dimensions.border + (index % dimensions.columns) * (W + dimensions.gap),
+        dimensions.border + Math.floor(index / dimensions.columns) * (H + dimensions.gap)
+    ];
+}
+
+let exportLayer;
+function drawComicPage(context, page, destination, selectedIndex = -1) {
+    const dimensions = pageDimensions(page);
+    const { width, height } = dimensions;
+    const scale = Math.min(destination.width / width, destination.height / height);
+    const x = destination.x + (destination.width - width * scale) / 2;
+    const y = destination.y + (destination.height - height * scale) / 2;
+    context.save();
+    context.translate(x, y);
+    context.scale(scale, scale);
+    context.fillStyle = '#fff1d2';
+    context.fillRect(0, 0, width, height);
+    exportLayer ??= document.createElement('canvas');
+    exportLayer.width = W;
+    exportLayer.height = H;
+    const layer = exportLayer.getContext('2d');
+    for (let i = 0; i < frameCount(page); i++) {
+        const [left, top] = frameOrigin(i, dimensions);
+        const frame = page.frames[i];
+        context.drawImage(blankPaper, left, top);
+        if (hasFrame(frame)) {
+            const pixels = layer.createImageData(W, H);
+            for (let p = 0; p < N; p++) {
+                const color = frame.ink && frame.ink[p] !== E ? frame.ink[p] : frame.tone?.[p] ?? E;
+                if (color === E) continue;
+                pixels.data[p * 4] = (color >> 11) * 255 / 31;
+                pixels.data[p * 4 + 1] = ((color >> 5) & 63) * 255 / 63;
+                pixels.data[p * 4 + 2] = (color & 31) * 255 / 31;
+                pixels.data[p * 4 + 3] = 255;
+            }
+            layer.putImageData(pixels, 0, 0);
+            context.drawImage(exportLayer, left, top);
+        }
+        context.lineWidth = i === selectedIndex ? 8 : 4;
+        context.strokeStyle = i === selectedIndex ? '#a2651e' : '#34271b';
+        context.strokeRect(left, top, W, H);
+    }
+    context.restore();
+    return { x, y, scale, dimensions };
+}
+
+let pagePreview;
+function renderPageView() {
+    ctx.fillStyle = '#bc9d71';
+    ctx.fillRect(X, Y, W, H);
+    pagePreview = drawComicPage(ctx, currentPage(), { x: X + 8, y: Y + 8, width: W - 16, height: H - 16 }, project.frame);
+}
+
+function selectPreviewFrame(x, y) {
+    const { x: left, y: top, scale, dimensions } = pagePreview;
+    const px = (x - left) / scale, py = (y - top) / scale;
+    for (let i = 0; i < frameCount(); i++) {
+        const [fx, fy] = frameOrigin(i, dimensions);
+        if (px >= fx && px < fx + W && py >= fy && py < fy + H) {
+            requestFrame(project.page, i);
+            return;
+        }
+    }
+}
+
+function storage() {
+    if (!database) {
+        database = new Promise((resolve, reject) => {
+            const request = indexedDB.open('skicak-comic', 1);
+            request.onupgradeneeded = () => request.result.createObjectStore('projects');
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+    }
+    return database;
+}
+
+async function restoreProject() {
+    const db = await storage();
+    const stored = await new Promise((resolve, reject) => {
+        const request = db.transaction('projects').objectStore('projects').get('current');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+    });
+    if (stored?.version === 1 && stored.pages.length) project = stored;
+    loadFrame();
+}
+
+function showStatus(message) {
+    if (editStatus.textContent === message) return;
+    editStatus.textContent = message;
+    document.querySelector('#save-status').textContent = message;
+}
+
+function persistProject() {
+    clearTimeout(saveTimer);
+    storeFrame();
+    const snapshot = structuredClone(project);
+    const generation = saveGeneration;
+    const write = writes.then(async () => {
+        const db = await storage();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction('projects', 'readwrite');
+            tx.oncomplete = resolve;
+            tx.onabort = tx.onerror = () => reject(tx.error);
+            tx.objectStore('projects').put(snapshot, 'current');
+        });
+    });
+    writes = write.catch(() => {});
+    return write.then(() => {
+        if (generation === saveGeneration) showStatus('Saved on this device');
+    }).catch(() => {
+        showStatus('Local save failed. Download the project to keep it.');
+    });
+}
+
+function scheduleSave() {
+    saveGeneration++;
+    clearTimeout(saveTimer);
+    showStatus('Saving…');
+    saveTimer = setTimeout(persistProject, 420);
+}
+
+function markFrameChanged() {
+    currentPage().frames[project.frame].dirty = true;
+    scheduleSave();
+}
+
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && editStatus.textContent === 'Saving…') persistProject();
+});
+
+function openPages() {
+    if (!closeDrafts()) return;
+    storeFrame();
+    updatePanel();
+    render();
+    refreshPagesDialog();
+    pageDialog.showModal();
+}
+
+function refreshPagesDialog() {
+    const page = currentPage();
+    pageTitle.value = page.title;
+    document.querySelector('#dialog-pages').replaceChildren(
+        ...project.pages.map((item, i) => new Option(editLabel(item, i), i)));
+    document.querySelector('#dialog-pages').value = project.page;
+    document.querySelector('#move-page-earlier').disabled = project.page === 0;
+    document.querySelector('#move-page-later').disabled = project.page === project.pages.length - 1;
+    document.querySelector('#delete-page').disabled = project.pages.length === 1;
+    layoutChoices.replaceChildren();
+    for (const [key, layout] of Object.entries(layouts)) {
+        const button = document.createElement('button');
+        const preview = document.createElement('span');
+        preview.className = 'layout-preview';
+        preview.style.gridTemplateColumns = 'repeat(' + layout.columns + ', 1fr)';
+        for (let i = 0; i < layout.rows * layout.columns; i++) preview.append(document.createElement('i'));
+        button.type = 'button';
+        button.setAttribute('aria-pressed', String(page.layout === key));
+        button.append(preview, layout.label);
+        button.addEventListener('click', () => {
+            storeFrame();
+            page.layout = key;
+            project.frame = Math.min(project.frame, frameCount() - 1);
+            loadFrame();
+            syncWorkspace();
+            refreshPagesDialog();
+            scheduleSave();
+            render();
+        });
+        layoutChoices.append(button);
+    }
+    document.querySelector('#layout-note').textContent = page.frames.slice(frameCount()).some(hasFrame)
+        ? 'Art in frames outside this layout is kept. Choose a larger layout to see it again.' : '';
+}
+
+function addPage(duplicate) {
+    storeFrame();
+    const page = duplicate ? structuredClone(currentPage()) : makePage();
+    if (duplicate) page.title = (editLabel(page, project.page) + ' copy').slice(0, 60);
+    project.pages.splice(project.page + 1, 0, page);
+    openFrame(project.page + 1, 0);
+    refreshPagesDialog();
+    pageTitle.focus();
+}
+
+function movePage(delta) {
+    const index = project.page, target = index + delta;
+    const [page] = project.pages.splice(index, 1);
+    project.pages.splice(target, 0, page);
+    project.page = target;
+    syncWorkspace();
+    refreshPagesDialog();
+    scheduleSave();
+}
+
+function openSave() {
+    storeFrame();
+    document.querySelector('#draft-save-note').hidden = !(textDraft || bubbleDraft);
+    saveDialog.showModal();
+}
+
+function download(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function exportPage() {
+    storeFrame();
+    const page = currentPage();
+    const output = document.createElement('canvas');
+    const { width, height } = pageDimensions(page);
+    output.width = width;
+    output.height = height;
+    drawComicPage(output.getContext('2d'), page, { x: 0, y: 0, width, height });
+    const name = editLabel(page, project.page).trim().replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-|-$/g, '') || 'page';
+    output.toBlob(blob => {
+        if (blob) download(blob, 'skicak-' + name + '.png');
+    });
+}
+
+function encodePixels(pixels) {
+    if (!pixels) return null;
+    const runs = [];
+    for (let start = 0; start < pixels.length;) {
+        const color = pixels[start];
+        let end = start + 1;
+        while (end < pixels.length && end - start < 65535 && pixels[end] === color) end++;
+        runs.push(end - start, color);
+        start = end;
+    }
+    const compressed = runs.length < pixels.length;
+    const data = compressed ? Uint16Array.from(runs) : pixels;
+    const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    }
+    return { encoding: compressed ? 'runs' : 'pixels', data: btoa(binary) };
+}
+
+function decodePixels(layer) {
+    if (layer === null || layer === undefined) return null;
+    if (!layer || !['runs', 'pixels'].includes(layer.encoding) ||
+        typeof layer.data !== 'string' || layer.data.length > Math.ceil(N * 2 / 3) * 4) {
+        throw new Error('Invalid layer');
+    }
+    const binary = atob(layer.data);
+    if (binary.length % 2 !== 0) throw new Error('Invalid layer size');
+    const words = new Uint16Array(Uint8Array.from(binary, char => char.charCodeAt(0)).buffer);
+    if (layer.encoding === 'pixels' && words.length === N) return words;
+    if (layer.encoding !== 'runs' || words.length % 2 !== 0) throw new Error('Invalid pixel data');
+    const pixels = new Uint16Array(N);
+    let offset = 0;
+    for (let i = 0; i < words.length; i += 2) {
+        const end = offset + words[i];
+        if (end > N || end === offset) throw new Error('Invalid pixel run');
+        pixels.fill(words[i + 1], offset, end);
+        offset = end;
+    }
+    if (offset !== N) throw new Error('Incomplete image');
+    return pixels;
+}
+
+function exportProject() {
+    storeFrame();
+    const file = {
+        format: 'SKICAK', version: 1, page: project.page, frame: project.frame,
+        pages: project.pages.map(page => ({
+            title: page.title, layout: page.layout,
+            frames: Array.from(page.frames, frame => frame ? {
+                ink: encodePixels(frame.ink), tone: encodePixels(frame.tone)
+            } : null)
+        }))
+    };
+    download(new Blob([JSON.stringify(file)], { type: 'application/json' }), 'comic.skicak.json');
+}
+
+async function importProject(file) {
+    if (!file) return;
+    let imported;
+    try {
+        const data = JSON.parse(await file.text());
+        if (data.format !== 'SKICAK' || data.version !== 1 || !Array.isArray(data.pages) || !data.pages.length) {
+            throw new Error('Invalid project');
+        }
+        const pages = data.pages.map(page => {
+            if (!Object.hasOwn(layouts, page.layout) || !Array.isArray(page.frames) || page.frames.length > 6) {
+                throw new Error('Invalid page');
+            }
+            return {
+                title: typeof page.title === 'string' ? page.title.slice(0, 60) : '',
+                layout: page.layout,
+                frames: page.frames.map(frame => frame ? {
+                    ink: decodePixels(frame.ink), tone: decodePixels(frame.tone)
+                } : null)
+            };
+        });
+        const page = clamp(Number.isInteger(data.page) ? data.page : 0, 0, pages.length - 1);
+        const frame = clamp(Number.isInteger(data.frame) ? data.frame : 0, 0, frameCount(pages[page]) - 1);
+        imported = { version: 1, pages, page, frame };
+    } catch {
+        showStatus('This file could not be opened as a SKICAK project.');
+        return;
+    }
+    storeFrame();
+    if (project.pages.some(page => page.frames.some(hasFrame)) &&
+        !confirm('Replace the open comic with this project? Download your current project first if you want to keep it.')) return;
+    if (!closeDrafts()) return;
+    project = imported;
+    histories.clear();
+    pageView = false;
+    loadFrame();
+    syncWorkspace();
+    render();
+    await persistProject();
+    saveDialog.close();
+}
+
+window.addEventListener('keydown', e => {
+    if (!screen || !(e.ctrlKey || e.metaKey) || e.altKey ||
+        document.querySelector('dialog[open]') || e.target.closest?.('input,textarea,select,[contenteditable=true]')) return;
+    const key = e.key.toLowerCase();
+    if (key === 's') {
+        e.preventDefault();
+        openSave();
+    } else if (!pageView && !textDraft && !bubbleDraft && (key === 'z' || key === 'y')) {
+        e.preventDefault();
+        undo(key === 'y' || e.shiftKey);
+    }
+});
+
+pageSelect.addEventListener('change', () => requestFrame(Number(pageSelect.value), 0));
+frameSelect.addEventListener('change', () => requestFrame(project.page, Number(frameSelect.value)));
+pageViewButton.addEventListener('click', changePageView);
+document.querySelector('#manage-pages').addEventListener('click', openPages);
+document.querySelector('#save-comic').addEventListener('click', openSave);
+document.querySelector('#dialog-pages').addEventListener('change', e => {
+    openFrame(Number(e.target.value), 0);
+    refreshPagesDialog();
+});
+pageTitle.addEventListener('input', () => {
+    currentPage().title = pageTitle.value.trim();
+    const title = editLabel(currentPage(), project.page);
+    pageSelect.options[project.page].textContent = title;
+    document.querySelector('#dialog-pages').options[project.page].textContent = title;
+    scheduleSave();
+});
+document.querySelector('#add-page').addEventListener('click', () => addPage(false));
+document.querySelector('#duplicate-page').addEventListener('click', () => addPage(true));
+document.querySelector('#move-page-earlier').addEventListener('click', () => movePage(-1));
+document.querySelector('#move-page-later').addEventListener('click', () => movePage(1));
+document.querySelector('#delete-page').addEventListener('click', () => {
+    if (project.pages.length <= 1 || !confirm('Delete this page and its frames?')) return;
+    storeFrame();
+    const [removed] = project.pages.splice(project.page, 1);
+    removed.frames.forEach(frame => histories.delete(frame));
+    project.page = Math.min(project.page, project.pages.length - 1);
+    project.frame = 0;
+    loadFrame();
+    syncWorkspace();
+    refreshPagesDialog();
+    scheduleSave();
+    render();
+});
+document.querySelector('#save-local').addEventListener('click', persistProject);
+document.querySelector('#export-page').addEventListener('click', exportPage);
+document.querySelector('#export-project').addEventListener('click', exportProject);
+document.querySelector('#import-project').addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', () => {
+    const [file] = fileInput.files;
+    fileInput.value = '';
+    importProject(file);
+});
