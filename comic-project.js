@@ -90,10 +90,10 @@ function openFrame(page, frame) {
 function positionDevice() {
     const rect = canvas.getBoundingClientRect();
     const scale = rect.width / 1280;
-    devicePanel.style.transform = 'translate(' + (rect.left + X * scale) + 'px,' +
-        (rect.top + Y * scale) + 'px) scale(' + scale + ')';
+    devicePanel.style.transform = 'translate(' + (rect.left + 22 * scale) + 'px,' +
+        (rect.top + 95 * scale) + 'px) scale(' + scale + ')';
     workspaceNav.style.transform = 'translate(' + (rect.left + 1009 * scale) + 'px,' +
-        (rect.top + 380 * scale) + 'px) scale(' + scale + ')';
+        (rect.top + 360 * scale) + 'px) scale(' + scale + ')';
 }
 
 function showDeviceScreen(name) {
@@ -140,7 +140,7 @@ function editLabel(page, index) {
 }
 
 function syncWorkspace() {
-    workspaceNav.hidden = !screen;
+    workspaceNav.hidden = !screen || Boolean(textDraft || bubbleDraft);
     if (!screen) return;
     positionDevice();
     const pageButton = document.querySelector('#current-page');
@@ -653,10 +653,8 @@ document.querySelector('#next-frame').addEventListener('click', () => requestFra
 document.querySelector('#current-page').addEventListener('click', openPages);
 document.querySelector('#current-frame').addEventListener('click', changePageView);
 pageViewButton.addEventListener('click', changePageView);
-document.querySelector('#manage-pages').addEventListener('click', openPages);
 document.querySelector('#save-comic').addEventListener('click', openSave);
 for (const button of devicePanel.querySelectorAll('[data-back]')) button.addEventListener('click', backDevice);
-document.querySelector('#entry-back').addEventListener('click', closeEntry);
 document.querySelector('#entry-cancel').addEventListener('click', closeEntry);
 document.querySelector('#entry-apply').addEventListener('click', () => {
     const value = (entry.multiline ? entryValue.value : entryValue.value.replace(/\s*\n\s*/g, ' ')).trim();
