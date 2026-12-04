@@ -15,6 +15,31 @@
         ['#b49a7b', .105, 1], ['#a7744c', .045, 1], ['#ad6440', 0, 2], ['#a64b34', 0, 3]
     ];
 
+    const offlineStatus = panel.querySelector('#prague-offline-state');
+    const workerUrl = asset('prague-offline.js').href;
+    async function prepareOffline() {
+        if (!('serviceWorker' in navigator) || !('caches' in window)) return;
+        const markReady = async () => {
+            if (navigator.serviceWorker.controller?.scriptURL !== workerUrl ||
+                !(await caches.match(asset('prague-map.js?v=2')))) return false;
+            offlineStatus.textContent = 'Offline ready';
+            return true;
+        };
+        try {
+            if (await markReady()) return;
+            offlineStatus.textContent = 'Saving offline copy…';
+            await navigator.serviceWorker.register(workerUrl);
+            if (await markReady()) return;
+            const onController = () => markReady().then(ready => {
+                if (ready) navigator.serviceWorker.removeEventListener('controllerchange', onController);
+            });
+            navigator.serviceWorker.addEventListener('controllerchange', onController);
+            onController();
+        } catch {
+            offlineStatus.textContent = 'Map loaded';
+        }
+    }
+
     let data, pending, selected = -1, x, y, scale = initialScale, redraw;
     let drag, pinch;
     const pointers = new Map();
@@ -255,9 +280,7 @@
             }
             message.textContent = '';
             schedule();
-            if ('serviceWorker' in navigator) {
-                navigator.serviceWorker.register(asset('prague-offline.js')).catch(() => {});
-            }
+            prepareOffline();
         } catch {
             message.textContent = 'Map could not load. Return home and reopen Explore to retry.';
         } finally {

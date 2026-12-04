@@ -1,7 +1,7 @@
-const CACHE = 'skicak-prague-1';
+const CACHE = 'skicak-prague-2';
 const assets = [
     'SKICAK-iPhone.html', 'zoom-test.html', 'comic-project.js?v=page-layout',
-    'prague-map.js', 'prague-map.json'
+    'prague-map.js?v=2', 'prague-map.json'
 ];
 const urls = new Set(assets.map(path => new URL(path, self.registration.scope).href));
 
@@ -14,8 +14,8 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
     if (event.request.method !== 'GET' || !urls.has(event.request.url)) return;
     if (event.request.mode === 'navigate') {
-        event.respondWith(fetch(event.request).catch(() => caches.match(event.request)));
+        event.respondWith(fetch(event.request).catch(() => caches.open(CACHE).then(cache => cache.match(event.request))));
     } else {
-        event.respondWith(caches.match(event.request).then(cached => cached || fetch(event.request)));
+        event.respondWith(caches.open(CACHE).then(cache => cache.match(event.request)).then(cached => cached || fetch(event.request)));
     }
 });
