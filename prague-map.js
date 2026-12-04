@@ -1,0 +1,267 @@
+(() => {
+    const src = document.currentScript.src;
+    const asset = file => new URL(file, src);
+    const panel = document.querySelector('#prague-map');
+    const plot = panel.querySelector('#prague-plot');
+    const ctx = plot.getContext('2d');
+    const message = panel.querySelector('#prague-status');
+    const placeList = panel.querySelector('#prague-places');
+    const placesButton = panel.querySelector('#prague-find');
+    const width = plot.width, height = plot.height;
+    const minScale = .025, maxScale = .62, initialScale = .072;
+    const paper = '#f6e5ce', cream = '#fff0cd', ink = '#30251c', red = '#a64b34';
+    const roads = [
+        ['#93b7c8', 0, 2], ['#929887', .05, 1], ['#b2a593', .25, 1],
+        ['#b49a7b', .105, 1], ['#a7744c', .045, 1], ['#ad6440', 0, 2], ['#a64b34', 0, 3]
+    ];
+
+    let data, pending, selected = -1, x, y, scale = initialScale, redraw;
+    let drag, pinch;
+    const pointers = new Map();
+    const clamp = (v, min, max) => Math.min(Math.max(v, min), max);
+
+    function bound() {
+        const halfWidth = width / (2 * scale), halfHeight = height / (2 * scale);
+        x = halfWidth * 2 >= data.size[0] ? data.size[0] / 2 : clamp(x, halfWidth, data.size[0] - halfWidth);
+        y = halfHeight * 2 >= data.size[1] ? data.size[1] / 2 : clamp(y, halfHeight, data.size[1] - halfHeight);
+    }
+
+    function center() {
+        [x, y] = data.center;
+        selected = -1;
+        scale = initialScale;
+        bound();
+    }
+
+    function projectPoint(event) {
+        const rect = plot.getBoundingClientRect();
+        return [(event.clientX - rect.left) * width / rect.width, (event.clientY - rect.top) * height / rect.height];
+    }
+
+    function zoomAt(next, from, to = from) {
+        const anchorX = x + (from[0] - width / 2) / scale;
+        const anchorY = y + (from[1] - height / 2) / scale;
+        scale = clamp(next, minScale, maxScale);
+        x = anchorX - (to[0] - width / 2) / scale;
+        y = anchorY - (to[1] - height / 2) / scale;
+        bound();
+        schedule();
+    }
+
+    function pan(dx, dy) {
+        x += dx / scale;
+        y += dy / scale;
+        bound();
+        schedule();
+    }
+
+    function schedule() {
+        if (!redraw) redraw = requestAnimationFrame(() => {
+            redraw = null;
+            if (!panel.hidden && placeList.hidden) draw();
+        });
+    }
+
+    function draw() {
+        const left = x - width / (2 * scale), top = y - height / (2 * scale);
+        const right = left + width / scale, bottom = top + height / scale;
+        const tx = value => (value - left) * scale, ty = value => (value - top) * scale;
+        ctx.fillStyle = paper;
+        ctx.fillRect(0, 0, width, height);
+
+        for (const [ax,ay,bx,by,cx,cy,water] of data.areas) {
+            if (Math.max(ax,bx,cx) < left || Math.min(ax,bx,cx) > right ||
+                Math.max(ay,by,cy) < top || Math.min(ay,by,cy) > bottom) continue;
+            ctx.fillStyle = water ? '#93b7c8' : '#cbd3a0';
+            ctx.beginPath();
+            ctx.moveTo(tx(ax),ty(ay));
+            ctx.lineTo(tx(bx),ty(by));
+            ctx.lineTo(tx(cx),ty(cy));
+            ctx.fill();
+        }
+
+        let previous = -1;
+        for (const [l,t,r,b,first,count,style] of data.paths) {
+            if (scale < roads[style][1] || r < left || l > right || b < top || t > bottom) continue;
+            if (style !== previous) {
+                if (previous !== -1) ctx.stroke();
+                ctx.strokeStyle = roads[style][0];
+                ctx.lineWidth = roads[style][2];
+                ctx.beginPath();
+                previous = style;
+            }
+            ctx.moveTo(tx(data.points[first*2]),ty(data.points[first*2+1]));
+            for (let i=first+1;i<first+count;i++) ctx.lineTo(tx(data.points[i*2]),ty(data.points[i*2+1]));
+        }
+        if (previous !== -1) ctx.stroke();
+
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = '#926e51';
+        ctx.strokeRect(tx(0),ty(0),data.size[0]*scale,data.size[1]*scale);
+        const occupied = [[7,height-43,224,40], [width-65,6,63,70]];
+        function label([px,py,rank,name], point = false, focus = false) {
+            if (occupied.length >= 70 || px < left || px > right || py < top || py > bottom) return;
+            const ox = tx(px), oy = ty(py);
+            ctx.font = (point || rank === 0 ? 'bold ' : '') + '15px system-ui, sans-serif';
+            const w = Math.ceil(ctx.measureText(name).width) + 10, h = 22;
+            let lx = point ? ox + 10 : ox - w/2;
+            if (point && lx+w > width-7) lx = ox-w-10;
+            const ly = oy-h/2;
+            if (lx < 7 || ly < 7 || lx+w > width-7 || ly+h > height-7 ||
+                occupied.some(([a,b,c,d]) => lx < a+c && lx+w > a && ly < b+d && ly+h > b)) return;
+            occupied.push([lx,ly,w,h]);
+            if (point) {
+                ctx.fillStyle = red;
+                ctx.beginPath();
+                ctx.arc(ox,oy,focus ? 7 : 4,0,Math.PI*2);
+                ctx.fill();
+            }
+            ctx.fillStyle = focus ? '#ffd370' : point ? cream : paper;
+            ctx.fillRect(lx,ly,w,h);
+            if (point) ctx.strokeRect(lx,ly,w,h);
+            ctx.fillStyle = point ? red : ink;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(name,lx+w/2,ly+h/2);
+        }
+        if (selected >= 0) label(data.places[selected],true,true);
+        if (scale >= .062) data.places.forEach((place,i) => { if (i !== selected) label(place,true); });
+        for (const place of data.labels) {
+            if (scale >= [0,.095,.155,.26][place[2]]) label(place);
+        }
+
+        const meters = scale < .04 ? 5000 : scale < .10 ? 2000 : scale < .20 ? 1000 : scale < .40 ? 500 : 200;
+        const distance = Math.round(meters * scale);
+        ctx.fillStyle = cream;
+        ctx.fillRect(9,height-40,distance+16,31);
+        ctx.fillRect(width-61,10,49,59);
+        ctx.strokeStyle = ink;
+        ctx.beginPath();
+        ctx.moveTo(17,height-19);
+        ctx.lineTo(17,height-14);
+        ctx.lineTo(17+distance,height-14);
+        ctx.lineTo(17+distance,height-19);
+        ctx.stroke();
+        ctx.font = 'bold 14px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillStyle = ink;
+        ctx.fillText(meters >= 1000 ? meters/1000 + ' km' : meters + ' m',17,height-28);
+        ctx.fillText('N',width-41,54);
+        ctx.fillStyle = red;
+        ctx.beginPath();
+        ctx.moveTo(width-36,18);
+        ctx.lineTo(width-45,40);
+        ctx.lineTo(width-27,40);
+        ctx.fill();
+    }
+
+    function geometry() {
+        const [a,b] = pointers.values();
+        return { center:[(a[0]+b[0])/2,(a[1]+b[1])/2], distance:Math.max(1,Math.hypot(a[0]-b[0],a[1]-b[1])) };
+    }
+
+    plot.addEventListener('pointerdown', event => {
+        if (!data || event.button !== 0 || pointers.size >= 2) return;
+        plot.setPointerCapture(event.pointerId);
+        pointers.set(event.pointerId,projectPoint(event));
+        if (pointers.size === 1) drag = pointers.get(event.pointerId);
+        else { pinch = geometry(); drag = null; }
+    });
+    plot.addEventListener('pointermove', event => {
+        if (!pointers.has(event.pointerId)) return;
+        const point = projectPoint(event);
+        pointers.set(event.pointerId,point);
+        if (pinch && pointers.size === 2) {
+            const next = geometry();
+            zoomAt(scale * next.distance/pinch.distance,pinch.center,next.center);
+            pinch = next;
+        } else if (drag) {
+            pan(drag[0]-point[0],drag[1]-point[1]);
+            drag = point;
+        }
+    });
+    for (const type of ['pointerup','pointercancel','lostpointercapture']) {
+        plot.addEventListener(type,event => {
+            if (!pointers.delete(event.pointerId)) return;
+            drag = null;
+            if (!pointers.size) pinch = null;
+        });
+    }
+    plot.addEventListener('wheel',event => {
+        if (!data) return;
+        event.preventDefault();
+        zoomAt(scale * Math.exp(-event.deltaY * (event.deltaMode ? .025 : .0025)),projectPoint(event));
+    },{passive:false});
+    plot.addEventListener('keydown',event => {
+        if (!data) return;
+        const dx = event.key === 'ArrowLeft' ? -64 : event.key === 'ArrowRight' ? 64 : 0;
+        const dy = event.key === 'ArrowUp' ? -64 : event.key === 'ArrowDown' ? 64 : 0;
+        if (dx || dy) { event.preventDefault(); pan(dx,dy); }
+    });
+
+    function showPlaces(show) {
+        placeList.hidden = !show;
+        placesButton.textContent = show ? 'Back to map' : 'Find places';
+        if (!show) schedule();
+    }
+    panel.querySelector('#prague-home').onclick = () => {
+        panel.hidden = true;
+        pointers.clear();
+        drag = pinch = null;
+        showPlaces(false);
+        document.querySelector('#screen').focus();
+    };
+    panel.querySelector('#prague-center').onclick = () => {
+        if (data) { center(); showPlaces(false); }
+    };
+    for (const [id,factor] of [['#prague-in',1.65],['#prague-out',1/1.65]]) {
+        panel.querySelector(id).onclick = () => {
+            if (data) { showPlaces(false); zoomAt(scale*factor,[width/2,height/2]); }
+        };
+    }
+    placesButton.onclick = () => { if (data) showPlaces(placeList.hidden); };
+
+    function resize() {
+        if (panel.hidden) return;
+        const rect = document.querySelector('#screen').getBoundingClientRect();
+        panel.style.transform = 'translate(' + rect.left + 'px,' + rect.top + 'px) scale(' + rect.width/1280 + ')';
+    }
+    new ResizeObserver(resize).observe(document.querySelector('#screen'));
+
+    window.openPragueExplorer = async () => {
+        panel.hidden = false;
+        resize();
+        panel.querySelector('#prague-home').focus();
+        if (data) { schedule(); return; }
+        if (pending) return;
+        message.textContent = 'Loading offline map…';
+        pending = fetch(asset('prague-map.json')).then(response => {
+            if (!response.ok) throw new Error('Map unavailable');
+            return response.json();
+        });
+        try {
+            data = await pending;
+            center();
+            for (const [index,[px,py,,name]] of data.places.entries()) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = name;
+                button.onclick = () => {
+                    selected = index; x = px; y = py; scale = .22; bound();
+                    showPlaces(false);
+                    plot.focus();
+                };
+                placeList.append(button);
+            }
+            message.textContent = '';
+            schedule();
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.register(asset('prague-offline.js')).catch(() => {});
+            }
+        } catch {
+            message.textContent = 'Map could not load. Return home and reopen Explore to retry.';
+        } finally {
+            pending = null;
+        }
+    };
+})();
