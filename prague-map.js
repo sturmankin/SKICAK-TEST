@@ -8,7 +8,7 @@
     const placeList = panel.querySelector('#prague-places');
     const placesButton = panel.querySelector('#prague-find');
     const width = plot.width, height = plot.height;
-    const minScale = .025, maxScale = .62, initialScale = .072;
+    const minScale = .025, maxScale = 4.2, initialScale = .072;
     const paper = '#f6e5ce', cream = '#fff0cd', ink = '#30251c', red = '#a64b34';
     const roads = [
         ['#93b7c8', 0, 2], ['#929887', .05, 1], ['#b2a593', .25, 1],
@@ -21,7 +21,7 @@
         if (!('serviceWorker' in navigator) || !('caches' in window)) return;
         const markReady = async () => {
             if (navigator.serviceWorker.controller?.scriptURL !== workerUrl ||
-                !(await caches.match(asset('prague-map.js?v=2')))) return false;
+                !(await caches.match(asset('prague-map.js?v=3')))) return false;
             offlineStatus.textContent = 'Offline ready';
             return true;
         };
@@ -40,7 +40,7 @@
         }
     }
 
-    let data, pending, selected = -1, x, y, scale = initialScale, redraw;
+    let data, detail, pending, selected = -1, x, y, scale = initialScale, redraw;
     let drag, pinch;
     const pointers = new Map();
     const clamp = (v, min, max) => Math.min(Math.max(v, min), max);
@@ -87,6 +87,59 @@
         });
     }
 
+    function openDetail(buffer) {
+        const bytes = new Uint8Array(buffer);
+        const view = new DataView(buffer);
+        const u16 = at => view.getUint16(at,true);
+        const u32 = at => view.getUint32(at,true);
+        if (bytes.length < 20 || u32(0) !== 0x31444750) throw new Error('Unsupported map detail');
+        const cell = u16(4), columns = u16(6), rows = u16(8), count = u32(12);
+        const payload = 20 + count * 6;
+        if (!cell || !columns || !rows || !count || count > rows * columns || payload + u32(16) !== bytes.length) {
+            throw new Error('Invalid map detail');
+        }
+        let previousKey = -1, previousOffset = -1;
+        for (let i=0; i<count; ++i) {
+            const key = u16(20+i*6), offset = u32(22+i*6);
+            if (key <= previousKey || key >= rows*columns || offset <= previousOffset ||
+                offset >= bytes.length-payload || (!i && offset !== 0)) throw new Error('Invalid detail tile');
+            previousKey=key; previousOffset=offset;
+        }
+        return { bytes, cell, columns, rows, count, payload, u16, u32 };
+    }
+
+    function detailTiles(left,top,right,bottom,callback) {
+        const {bytes,cell,columns,rows,count,payload,u16,u32} = detail;
+        const x0 = Math.max(0,Math.floor(left/cell)), y0 = Math.max(0,Math.floor(top/cell));
+        const x1 = Math.min(columns-1,Math.floor(right/cell)), y1 = Math.min(rows-1,Math.floor(bottom/cell));
+        for (let y=y0; y<=y1; ++y) for (let x=x0; x<=x1; ++x) {
+            const key = y*columns+x;
+            let lo=0, hi=count;
+            while(lo<hi) {
+                const mid=(lo+hi)>>1;
+                if(u16(20+mid*6)<key) lo=mid+1;
+                else hi=mid;
+            }
+            if (lo === count || u16(20+lo*6) !== key) continue;
+            const end = lo+1 < count ? payload+u32(22+(lo+1)*6) : bytes.length;
+            for (let at=payload+u32(22+lo*6); at+2<=end;) {
+                const type=bytes[at++];
+                if (type <= 1) {
+                    const n=bytes[at++];
+                    if (n<(type===0?3:2) || at+n*2>end) break;
+                    callback(type,x*cell,y*cell,bytes.subarray(at,at+n*2));
+                    at+=n*2;
+                } else {
+                    if (type>4 || at+3>end) break;
+                    const px=bytes[at++],py=bytes[at++],n=bytes[at++];
+                    if (!n || n>40 || at+n>end) break;
+                    callback(type,x*cell+px,y*cell+py,bytes.subarray(at,at+n));
+                    at+=n;
+                }
+            }
+        }
+    }
+
     function draw() {
         const left = x - width / (2 * scale), top = y - height / (2 * scale);
         const right = left + width / scale, bottom = top + height / scale;
@@ -105,13 +158,36 @@
             ctx.fill();
         }
 
+        if (detail && scale >= .25) {
+            detailTiles(left,top,right,bottom,(type,ox,oy,coordinates) => {
+                if (type>1) return;
+                ctx.beginPath();
+                ctx.moveTo(tx(ox+coordinates[0]),ty(oy+coordinates[1]));
+                for (let i=2;i<coordinates.length;i+=2) ctx.lineTo(tx(ox+coordinates[i]),ty(oy+coordinates[i+1]));
+                if (type === 0) {
+                    ctx.closePath();
+                    ctx.fillStyle = '#d9ac98';
+                    ctx.fill();
+                    if (scale >= .8) {
+                        ctx.strokeStyle='#bd846f';
+                        ctx.lineWidth=.85;
+                        ctx.stroke();
+                    }
+                } else {
+                    ctx.strokeStyle='#a89277';
+                    ctx.lineWidth=scale > 1 ? 1.45 : 1;
+                    ctx.stroke();
+                }
+            });
+        }
+
         let previous = -1;
         for (const [l,t,r,b,first,count,style] of data.paths) {
             if (scale < roads[style][1] || r < left || l > right || b < top || t > bottom) continue;
             if (style !== previous) {
                 if (previous !== -1) ctx.stroke();
                 ctx.strokeStyle = roads[style][0];
-                ctx.lineWidth = roads[style][2];
+                ctx.lineWidth = roads[style][2] + (scale > 1 ? 2 : 0);
                 ctx.beginPath();
                 previous = style;
             }
@@ -122,12 +198,12 @@
 
         ctx.lineWidth = 1;
         ctx.strokeStyle = '#926e51';
-        ctx.strokeRect(tx(0),ty(0),data.size[0]*scale,data.size[1]*scale);
+        if (scale < .2) ctx.strokeRect(tx(0),ty(0),data.size[0]*scale,data.size[1]*scale);
         const occupied = [[7,height-43,224,40], [width-65,6,63,70]];
-        function label([px,py,rank,name], point = false, focus = false) {
+        function label([px,py,rank,name], point = false, focus = false, address = false) {
             if (occupied.length >= 70 || px < left || px > right || py < top || py > bottom) return;
             const ox = tx(px), oy = ty(py);
-            ctx.font = (point || rank === 0 ? 'bold ' : '') + '15px system-ui, sans-serif';
+            ctx.font = (point || rank === 0 ? 'bold ' : '') + (address ? '12px' : '15px') + ' system-ui, sans-serif';
             const w = Math.ceil(ctx.measureText(name).width) + 10, h = 22;
             let lx = point ? ox + 10 : ox - w/2;
             if (point && lx+w > width-7) lx = ox-w-10;
@@ -144,7 +220,7 @@
             ctx.fillStyle = focus ? '#ffd370' : point ? cream : paper;
             ctx.fillRect(lx,ly,w,h);
             if (point) ctx.strokeRect(lx,ly,w,h);
-            ctx.fillStyle = point ? red : ink;
+            ctx.fillStyle = point ? red : address ? '#865747' : ink;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
             ctx.fillText(name,lx+w/2,ly+h/2);
@@ -155,7 +231,18 @@
             if (scale >= [0,.095,.155,.26][place[2]]) label(place);
         }
 
-        const meters = scale < .04 ? 5000 : scale < .10 ? 2000 : scale < .20 ? 1000 : scale < .40 ? 500 : 200;
+        if (detail && scale >= .45) {
+            const addresses = [];
+            detailTiles(left,top,right,bottom,(type,px,py,bytes) => {
+                if (type<2 || (type===2 && scale<1.3) || occupied.length>=70) return;
+                const text = String.fromCharCode(...bytes);
+                if (type===2) addresses.push([px,py,1,text]);
+                else label([px,py,1,text],type===3);
+            });
+            for (const address of addresses) label(address,false,false,true);
+        }
+
+        const meters = scale < .04 ? 5000 : scale < .10 ? 2000 : scale < .20 ? 1000 : scale < .40 ? 500 : scale < .8 ? 200 : scale < 1.5 ? 100 : scale < 3 ? 50 : 20;
         const distance = Math.round(meters * scale);
         ctx.fillStyle = cream;
         ctx.fillRect(9,height-40,distance+16,31);
@@ -217,6 +304,9 @@
         event.preventDefault();
         zoomAt(scale * Math.exp(-event.deltaY * (event.deltaMode ? .025 : .0025)),projectPoint(event));
     },{passive:false});
+    plot.addEventListener('dblclick',event => {
+        if (data) zoomAt(scale*1.65,projectPoint(event));
+    });
     plot.addEventListener('keydown',event => {
         if (!data) return;
         const dx = event.key === 'ArrowLeft' ? -64 : event.key === 'ArrowRight' ? 64 : 0;
@@ -260,12 +350,18 @@
         if (data) { schedule(); return; }
         if (pending) return;
         message.textContent = 'Loading offline map…';
-        pending = fetch(asset('prague-map.json')).then(response => {
-            if (!response.ok) throw new Error('Map unavailable');
-            return response.json();
-        });
+        pending = Promise.all([
+            fetch(asset('prague-map.json')).then(response => {
+                if (!response.ok) throw new Error('Map unavailable');
+                return response.json();
+            }),
+            fetch(asset('PRAGUE.PMD')).then(response => {
+                if (!response.ok) throw new Error('Street detail unavailable');
+                return response.arrayBuffer();
+            }).then(openDetail)
+        ]);
         try {
-            data = await pending;
+            [data, detail] = await pending;
             center();
             for (const [index,[px,py,,name]] of data.places.entries()) {
                 const button = document.createElement('button');
